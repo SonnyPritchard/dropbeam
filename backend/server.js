@@ -9,7 +9,47 @@ const headscale = require("./headscale");
 
 const app = express();
 const PORT = process.env.PORT || 3001;
-const JWT_SECRET = process.env.JWT_SECRET || "change-me";
+const JWT_SECRET = process.env.JWT_SECRET;
+
+// Refuse to start with a missing or insecure signing key — otherwise tokens
+// could be forged with a publicly-known constant.
+if (!JWT_SECRET || JWT_SECRET === "change-me" || JWT_SECRET.length < 16) {
+  console.error(
+    "FATAL: JWT_SECRET is not set to a strong value. " +
+      "Set a long random JWT_SECRET (>= 16 chars) in the environment before starting."
+  );
+  process.exit(1);
+}
+
+// Simple in-memory per-IP rate limiter for auth endpoints (brute-force / stuffing).
+const authAttempts = new Map(); // ip -> { count, resetAt }
+const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const RATE_LIMIT_MAX = 10;
+
+function rateLimitAuth(req, res, next) {
+  const ip = req.ip || req.socket?.remoteAddress || "unknown";
+  const now = Date.now();
+
+  // Opportunistically prune expired entries so the map can't grow unbounded.
+  if (authAttempts.size > 5000) {
+    for (const [k, v] of authAttempts) {
+      if (now > v.resetAt) authAttempts.delete(k);
+    }
+  }
+
+  let rec = authAttempts.get(ip);
+  if (!rec || now > rec.resetAt) {
+    rec = { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
+    authAttempts.set(ip, rec);
+  }
+  rec.count++;
+
+  if (rec.count > RATE_LIMIT_MAX) {
+    res.set("Retry-After", String(Math.ceil((rec.resetAt - now) / 1000)));
+    return res.status(429).json({ error: "Too many attempts, try again later" });
+  }
+  next();
+}
 
 app.use((req, res, next) => {
   res.header("Access-Control-Allow-Origin", "*");
@@ -35,7 +75,7 @@ const authMiddleware = (req, res, next) => {
   }
 };
 
-app.post("/auth/signup", async (req, res) => {
+app.post("/auth/signup", rateLimitAuth, async (req, res) => {
   try {
     const { name, email, password } = req.body;
     if (!name || !email || !password) {
@@ -54,7 +94,7 @@ app.post("/auth/signup", async (req, res) => {
   }
 });
 
-app.post("/auth/login", async (req, res) => {
+app.post("/auth/login", rateLimitAuth, async (req, res) => {
   try {
     const { email, password } = req.body;
     if (!email || !password) {

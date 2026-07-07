@@ -41,7 +41,8 @@ let incomingTransfers = new Map(); // transferId -> { chunks, meta }
 // ─── Signaling Server ─────────────────────────────────────────────────────────
 function startSignalingServer() {
   const expressApp = express();
-  expressApp.use(express.json({ limit: '50mb' }));
+  // Signaling payloads (SDP/ICE) are small; cap the body to limit DoS exposure.
+  expressApp.use(express.json({ limit: '256kb' }));
 
   const server = http.createServer(expressApp);
   const wss = new WebSocketServer({ server });
@@ -191,6 +192,41 @@ function getDeviceList() {
   return Array.from(discoveredDevices.values());
 }
 
+// Resolve a peer-supplied filename to a safe path inside `dir`.
+// Strips any directory components and leading dots so a malicious name like
+// "../../.bashrc" or "/etc/cron.d/x" cannot escape the target directory
+// (path traversal → arbitrary file write). Throws if containment can't be met.
+function safeJoin(dir, rawName) {
+  const base = path.basename(String(rawName || '')).replace(/^\.+/, '').trim();
+  const name = base || 'untitled';
+  const resolved = path.join(dir, name);
+  if (resolved !== dir && !resolved.startsWith(dir + path.sep)) {
+    throw new Error('Invalid file name');
+  }
+  return { name, resolved };
+}
+
+// Prompt the user to accept an incoming file before it is written to disk.
+// Applied to the HTTP transfer path so it matches the WebRTC accept/decline flow
+// and no peer can silently drop files into Downloads.
+async function promptAcceptTransfer(senderIp, fileName, fileSize) {
+  if (!mainWindow) return false;
+  try {
+    const result = await dialog.showMessageBox(mainWindow, {
+      type: 'question',
+      buttons: ['Accept', 'Decline'],
+      defaultId: 0,
+      cancelId: 1,
+      title: 'Incoming Transfer',
+      message: 'Incoming file transfer',
+      detail: `${fileName} (${formatBytes(fileSize)})\nFrom: ${senderIp || 'unknown'}`,
+    });
+    return result.response === 0;
+  } catch {
+    return false;
+  }
+}
+
 // ─── IPC Handlers ─────────────────────────────────────────────────────────────
 ipcMain.handle('get-self-info', () => ({
   id: deviceId,
@@ -235,13 +271,14 @@ ipcMain.handle('show-transfer-dialog', async (event, { fromName, fileName, fileS
 // Save received file chunks
 ipcMain.handle('save-file', async (event, { fileName, chunks }) => {
   const downloadsDir = app.getPath('downloads');
-  let filePath = path.join(downloadsDir, fileName);
+  const { name: safeName, resolved } = safeJoin(downloadsDir, fileName);
+  let filePath = resolved;
 
   // Avoid overwriting
   let counter = 1;
   while (fs.existsSync(filePath)) {
-    const ext = path.extname(fileName);
-    const base = path.basename(fileName, ext);
+    const ext = path.extname(safeName);
+    const base = path.basename(safeName, ext);
     filePath = path.join(downloadsDir, `${base} (${counter})${ext}`);
     counter++;
   }
@@ -255,7 +292,7 @@ ipcMain.handle('save-file', async (event, { fileName, chunks }) => {
   if (Notification.isSupported()) {
     new Notification({
       title: 'DropBeam',
-      body: `Received: ${fileName}`
+      body: `Received: ${path.basename(filePath)}`
     }).show();
   }
 
@@ -456,17 +493,34 @@ ipcMain.handle('tailscale:sendFile', async (event, { filePath, peerIp }) => {
 function startHttpTransferServer() {
   const transferApp = express();
   const uploadDir = os.tmpdir();
-  const upload = multer({ dest: uploadDir });
+  const upload = multer({ dest: uploadDir, limits: { files: 1, fields: 4 } });
 
-  transferApp.post('/receive', upload.single('file'), (req, res) => {
+  transferApp.post('/receive', upload.single('file'), async (req, res) => {
     try {
       if (!req.file) {
         return res.status(400).json({ ok: false, error: 'No file uploaded' });
       }
 
-      const originalName = req.file.originalname || 'untitled';
       const downloadsDir = app.getPath('downloads');
-      let filePath = path.join(downloadsDir, originalName);
+
+      // Sanitize the peer-supplied filename before it touches the filesystem.
+      let entry;
+      try {
+        entry = safeJoin(downloadsDir, req.file.originalname);
+      } catch {
+        try { fs.unlinkSync(req.file.path); } catch (_) {}
+        return res.status(400).json({ ok: false, error: 'Invalid file name' });
+      }
+      const originalName = entry.name;
+
+      // Require explicit user consent before writing (no silent drops to Downloads).
+      const accepted = await promptAcceptTransfer(req.ip, originalName, req.file.size);
+      if (!accepted) {
+        try { fs.unlinkSync(req.file.path); } catch (_) {}
+        return res.status(403).json({ ok: false, error: 'Transfer declined' });
+      }
+
+      let filePath = entry.resolved;
 
       // Avoid overwriting (same pattern as save-file handler)
       let counter = 1;
@@ -510,8 +564,11 @@ function startHttpTransferServer() {
   });
 
   const transferServer = http.createServer(transferApp);
-  transferServer.listen(47822, '0.0.0.0', () => {
-    console.log('[http-transfer] Listening on port 47822');
+  // Bind to loopback only. Mesh peers still reach this via `tailscale serve`
+  // (which proxies the tailnet → 127.0.0.1:47822), but it is no longer exposed
+  // raw on the LAN or any public interface.
+  transferServer.listen(47822, '127.0.0.1', () => {
+    console.log('[http-transfer] Listening on 127.0.0.1:47822');
   });
   transferServer.on('error', (err) => {
     console.error('[http-transfer] Server error:', err.message);
