@@ -21,6 +21,25 @@ if (!JWT_SECRET || JWT_SECRET === "change-me" || JWT_SECRET.length < 16) {
   process.exit(1);
 }
 
+// Internal address this process uses to reach Headscale (API calls + proxy target).
+const HEADSCALE_URL = process.env.HEADSCALE_URL || "http://localhost:8080";
+
+// The address *devices* use to reach this backend. Handed to clients as their
+// Tailscale login-server, so it must be reachable from the device and match
+// `server_url` in Headscale's config. Deliberately separate from HEADSCALE_URL:
+// that one points at loopback, which is meaningless on a remote device.
+const PUBLIC_URL = process.env.PUBLIC_URL;
+
+if (!PUBLIC_URL) {
+  console.error(
+    "FATAL: PUBLIC_URL is not set. Set it to the address devices use to reach " +
+      "this backend (e.g. https://connect.example.com). It is advertised to " +
+      "clients as their Tailscale login-server and must match `server_url` in " +
+      "Headscale's config."
+  );
+  process.exit(1);
+}
+
 // Simple in-memory per-IP rate limiter for auth endpoints (brute-force / stuffing).
 const authAttempts = new Map(); // ip -> { count, resetAt }
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
@@ -59,7 +78,10 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: "1mb" }));
+// Parse JSON on this app's own routes only. Mounted globally it would also
+// consume the body of requests bound for the Headscale proxy below, leaving
+// nothing to forward.
+const jsonBody = express.json({ limit: "1mb" });
 
 const authMiddleware = (req, res, next) => {
   const header = req.headers.authorization;
@@ -75,7 +97,7 @@ const authMiddleware = (req, res, next) => {
   }
 };
 
-app.post("/auth/signup", rateLimitAuth, async (req, res) => {
+app.post("/auth/signup", rateLimitAuth, jsonBody, async (req, res) => {
   try {
     const { name, email, password } = req.body;
     if (!name || !email || !password) {
@@ -94,7 +116,7 @@ app.post("/auth/signup", rateLimitAuth, async (req, res) => {
   }
 });
 
-app.post("/auth/login", rateLimitAuth, async (req, res) => {
+app.post("/auth/login", rateLimitAuth, jsonBody, async (req, res) => {
   try {
     const { email, password } = req.body;
     if (!email || !password) {
@@ -123,7 +145,7 @@ app.get("/auth/me", authMiddleware, (req, res) => {
   res.json({ id: user.id, name: user.name, email: user.email });
 });
 
-app.post("/devices/register", authMiddleware, async (req, res) => {
+app.post("/devices/register", authMiddleware, jsonBody, async (req, res) => {
   try {
     const user = db.getUserById(req.userId);
     if (!user) {
@@ -132,7 +154,11 @@ app.post("/devices/register", authMiddleware, async (req, res) => {
     const preAuthKey = await headscale.createPreAuthKey(user.name);
     res.json({
       preAuthKey,
-      headscaleUrl: process.env.HEADSCALE_URL || "http://localhost:8080",
+      // Field name kept for compatibility with already-installed clients, which
+      // destructure `headscaleUrl` and pass it to `tailscale up --login-server`.
+      // The value is this backend's public URL — control traffic reaches
+      // Headscale through the proxy below, not by dialling it directly.
+      headscaleUrl: PUBLIC_URL,
     });
   } catch (err) {
     res.status(500).json({ error: "Device registration failed" });
@@ -141,8 +167,12 @@ app.post("/devices/register", authMiddleware, async (req, res) => {
 
 app.use(
   createProxyMiddleware({
-    target: process.env.HEADSCALE_URL || "http://localhost:8080",
+    target: HEADSCALE_URL,
     changeOrigin: true,
+    // Tailscale's control protocol opens its connection with a POST carrying
+    // `Upgrade: tailscale-control-protocol`. Without upgrade handling that
+    // handshake dies here and devices never finish joining the mesh.
+    ws: true,
   })
 );
 

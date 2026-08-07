@@ -8,4 +8,7 @@ android/app/build/
 android/build/
 android/local.properties
 backend/dropbeam.db
+# SQLite runs in WAL mode, so it also writes these sidecars next to the db.
+backend/dropbeam.db-wal
+backend/dropbeam.db-shm
 backend/.env
